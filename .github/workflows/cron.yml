@@ -8,6 +8,8 @@ name: 3-hourly scan + score + daily digest
 #   SITE_URL      — your deployed Vercel URL (no trailing slash)
 #   CRON_SECRET   — same value you set in Vercel env
 
+permissions: {}
+
 on:
   schedule:
     # Every 3 hours at :05 — gives Vercel a few seconds headroom for
@@ -23,18 +25,55 @@ on:
     # the user's 8-9pm Eastern preference regardless of DST).
     - cron: "0 1 * * *"
   workflow_dispatch:
+    inputs:
+      send_digest:
+        description: Also send the daily digest
+        type: boolean
+        default: true
 
 jobs:
+  # Public repositories can lose their schedule after 60 days of inactivity.
+  # Check on the daily tick so a delayed or skipped run gets another chance.
+  # Only this job needs write access. It never checks out repository code.
+  renew-schedule:
+    if: (github.event.schedule == '0 1 * * *' || github.event_name == 'workflow_dispatch') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - name: Renew the active schedule every four weeks or on manual runs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          endpoint="repos/$GITHUB_REPOSITORY/actions/workflows/cron.yml"
+          workflow=$(gh api "$endpoint")
+          state=$(jq -er '.state' <<< "$workflow")
+          if [[ "$state" != active ]]; then
+            echo "Skipping inactive workflow."
+            exit 0
+          fi
+          updated=$(jq -er '.updated_at' <<< "$workflow")
+          last_update=$(date -d "$updated" +%s)
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]] || (( $(date +%s) - last_update >= 28 * 86400 )); then
+            gh api --method PUT "$endpoint/enable"
+            echo "Workflow renewal accepted."
+          fi
+
   scan-and-score:
     if: github.event.schedule == '5 */3 * * *' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
+    concurrency: radar-scan-and-score
     steps:
+      # The response includes the private watchlist and individual roles.
+      # Keep response bodies on the ephemeral runner, including on HTTP errors.
       - name: Scan target companies
         run: |
-          curl --fail-with-body --silent --show-error \
+          curl --fail --silent --show-error --output "$RUNNER_TEMP/scan.json" \
             --retry 3 --retry-delay 15 --retry-all-errors \
             -H "Authorization: Bearer $CRON_SECRET" \
             "$SITE_URL/api/cron/scan"
+          jq -ce '{scannedCount, targetCount, totalJobs, totalRoles, totalNew}
+            | select(all(.[]; type == "number") and .scannedCount > 0)' "$RUNNER_TEMP/scan.json" 2>/dev/null
         env:
           SITE_URL: ${{ secrets.SITE_URL }}
           CRON_SECRET: ${{ secrets.CRON_SECRET }}
@@ -48,28 +87,37 @@ jobs:
       # budget so this can't blow up cost.
       - name: Score new BV/HIGH/MEDIUM rows (loop)
         run: |
+          errors=0
           for i in 1 2 3 4; do
             echo "--- score pass $i ---"
-            curl --fail-with-body --silent --show-error \
+            curl --fail --silent --show-error --output "$RUNNER_TEMP/score.json" \
               --retry 3 --retry-delay 15 --retry-all-errors \
               -H "Authorization: Bearer $CRON_SECRET" \
               "$SITE_URL/api/cron/score"
-            echo
+            jq -ce '.totals | {scored, skipped, errored}
+              | select(all(.[]; type == "number"))' "$RUNNER_TEMP/score.json" 2>/dev/null
+            if ! jq -e '.totals.errored == 0' "$RUNNER_TEMP/score.json" >/dev/null; then
+              errors=1
+            fi
           done
+          exit "$errors"
         env:
           SITE_URL: ${{ secrets.SITE_URL }}
           CRON_SECRET: ${{ secrets.CRON_SECRET }}
 
   daily-digest:
-    if: github.event.schedule == '0 1 * * *' || github.event_name == 'workflow_dispatch'
+    if: github.event.schedule == '0 1 * * *' || (github.event_name == 'workflow_dispatch' && inputs.send_digest)
     runs-on: ubuntu-latest
     steps:
       - name: Send daily digest email
         run: |
-          curl --fail-with-body --silent --show-error \
+          curl --fail --silent --show-error --output "$RUNNER_TEMP/digest.json" \
             --retry 3 --retry-delay 15 --retry-all-errors \
             -H "Authorization: Bearer $CRON_SECRET" \
             "$SITE_URL/api/cron/digest"
+          jq -ce '{users, sent, skipped: (.skipped // 0)}
+            | select(all(.[]; type == "number"))' "$RUNNER_TEMP/digest.json" 2>/dev/null
+          jq -e '.sent == .users' "$RUNNER_TEMP/digest.json" >/dev/null
         env:
           SITE_URL: ${{ secrets.SITE_URL }}
           CRON_SECRET: ${{ secrets.CRON_SECRET }}
